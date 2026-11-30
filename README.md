@@ -203,7 +203,7 @@ Add to your project's `.mcp.json`:
 
 | Variable | Required | Default | Purpose |
 |----------|----------|---------|---------|
-| `VK_ACCESS_TOKEN` | for tool calls | — | The token tools act with, usually a community token. The server starts and lists its tools without one; calling a tool then returns an error saying so |
+| `VK_ACCESS_TOKEN` | for tool calls | — | The token tools act with, usually a community token. Several communities: their tokens separated by commas (see below). The server starts and lists its tools without one; calling a tool then returns an error saying so |
 | `VK_SERVICE_KEY` | no | — | Service key from your VK app. Reads the access token is refused (a wall, under a community token) are made with it; never used for writes. On its own, it is enough for public reads |
 | `VK_TIMEOUT_MS` | no | `30000` | Abort a VK request that hangs longer than this |
 | `VK_API_BASE` | no | `https://api.vk.com/method` | Point the server at an API mirror or proxy |
@@ -211,6 +211,29 @@ Add to your project's `.mcp.json`:
 VK rate-limits user tokens to a few calls per second. When it answers with
 error 6 (*too many requests*), the server backs off and retries up to three
 times before giving up, so short bursts of tool calls do not fail outright.
+
+### Several communities
+
+One server serves as many communities as you have tokens for. List the tokens
+in `VK_ACCESS_TOKEN`, separated by commas (spaces and line breaks work too):
+
+```json
+"env": { "VK_ACCESS_TOKEN": "vk1.a.first,vk1.a.second" }
+```
+
+The server asks VK which community each token belongs to; `vk_token_info`
+lists them. Tools that act as a community — posting, commenting, stories,
+messages, events — take a `community_id` (the ID or short name), and the model
+names the community there. A negative `owner_id` or a `group_id` that names one
+of your communities picks its token as well. With several communities and none
+named, a write is refused with the list of them: the server does not guess in
+whose name to post. A user token next to community tokens writes only where
+`owner_id` names a wall that is none of your communities. Reads (walls with `VK_SERVICE_KEY`, profiles, members) need
+no community.
+
+What a community token cannot do, several of them cannot do either: VK refuses
+community tokens editing or deleting posts, reading statistics and changing
+community settings (error 27). That is VK's rule, not the server's.
 
 ## Command line
 

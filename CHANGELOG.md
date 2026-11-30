@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.10.0
+
+- Several communities in one server (#16). `VK_ACCESS_TOKEN` takes several
+  tokens separated by commas or whitespace; each is asked of VK like a single
+  one, at most 8 at a time; a probe VK did not answer is repeated on a later
+  use, at most every 30 s (`VK_PROBE_RETRY_MS`), and a token VK rejected no
+  longer keeps every tool listed. Tools that act as a community take `community_id`
+  (ID or short name); a negative `owner_id` or a `group_id` naming a configured
+  community picks its token too. With several communities and none named, a
+  write is refused with the list of them instead of going out in a guessed
+  name. Reads go to a user token when one is configured; it writes only where
+  `owner_id` names a wall outside your communities, and a token VK could not
+  identify never writes unasked. `vk_events_listen`
+  keeps a stream per community, `vk_events_get` says which community its events
+  are from. `vk_token_info` answers `kind: "several"` with each token and the
+  communities; tokens never appear in it. `--check` reports each token. With a
+  single token everything works as before; `vk_events_get` now also returns
+  `community_id`
+
 ## 0.9.0
 
 - No hint sends a community-token user to `--login` any more. Error 5 and the

@@ -137,6 +137,33 @@ VK_ACCESS_TOKEN=vk2.a... npx vk-mcp-server --check
 
 ---
 
+## Several communities
+
+Create a token in each community the same way, and put them all in
+`VK_ACCESS_TOKEN`, separated by commas (spaces or line breaks work as well):
+
+```json
+"env": { "VK_ACCESS_TOKEN": "vk1.a.first,vk1.a.second" }
+```
+
+`--check` then reports each token: what it is and which community it acts as.
+In a chat, `vk_token_info` lists the communities with their IDs and short names.
+
+The model picks the community in each call: tools that act as one (posting,
+commenting, stories, messages, events) take `community_id` — the ID or short
+name — and a negative `owner_id` or a `group_id` naming one of your communities
+works as well. If several are configured and none is named, the server refuses
+the write and lists them, rather than guess. A user token among them writes
+only where `owner_id` names a wall that is none of your communities; a token VK
+could not identify never writes unasked. With a single token nothing changes
+and `community_id` is not needed.
+
+The limits of a community token stay: VK refuses it editing or deleting posts,
+reading statistics and changing community settings (error 27), however many
+tokens there are. Wall reads need `VK_SERVICE_KEY`, as with one community.
+
+---
+
 ## Remote installs
 
 VK binds a user token to the IP address that authorised it. When the browser
