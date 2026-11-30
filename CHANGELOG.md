@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.0
 
 - Several communities in one server (#16). `VK_ACCESS_TOKEN` takes several
   tokens separated by commas or whitespace; each is asked of VK like a single
