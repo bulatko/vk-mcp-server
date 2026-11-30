@@ -49,6 +49,8 @@ const update = (groupId, type, object = {}) => ({ type, object, group_id: groupI
 /** What VK answers, by token and method. */
 const answer = async (token, method) => {
   const group = groupOf(token);
+  // Community 404's probe fails: VK answers it with an internal error.
+  if (group?.id === 404 && method === 'groups.getTokenPermissions') return refuse(10, 'Internal server error');
   if (group) {
     switch (method) {
       case 'groups.getTokenPermissions':
@@ -65,6 +67,8 @@ const answer = async (token, method) => {
         return { response: [] };
       case 'wall.post':
         return { response: { post_id: group.id * 10 } };
+      case 'wall.createComment':
+        return { response: { comment_id: 1 } };
       case 'messages.send':
         return { response: 555 };
       case 'messages.getConversations':
@@ -82,6 +86,7 @@ const answer = async (token, method) => {
   if (token === USER) {
     if (method === 'users.get') return { response: [{ id: 7, first_name: 'Ivan' }] };
     if (method === 'stats.get') return { response: [{ period_from: 1 }] };
+    if (method === 'wall.post') return { response: { post_id: 1 } };
     return refuse(15, 'Access denied: no access to call this method');
   }
   return refuse(5, 'User authorization failed: invalid access_token (4).');
@@ -299,7 +304,8 @@ describe('several community tokens', () => {
       const lines = body.error.split('\n');
       expect(lines).toContain('1019 — Club 1019 (club_1019)');
       expect(lines).not.toContain('1020 — Club 1020 (club_1020)');
-      expect(lines.at(-1)).toBe('…and 3 more — vk_token_info lists all');
+      expect(lines).toContain('…and 3 more — vk_token_info lists all');
+      expect(lines.filter((l) => / — Club /.test(l))).toHaveLength(20);
 
       const { structured } = await call(client, 'vk_token_info');
       expect(structured.communities).toHaveLength(23);
@@ -345,5 +351,42 @@ describe('several community tokens', () => {
     for (const token of [A, B, INVALID]) expect(stderr).not.toContain(token);
     // A rejected token fails the check, as it does alone.
     expect(code).toBe(1);
+  }, 30000);
+
+  it('does not let a token whose probe failed comment in its name unasked', async () => {
+    await withServer([404, 202, 303].map(tokenOf).join(','), async (client) => {
+      const { structured } = await call(client, 'vk_token_info');
+      expect(structured.tokens.map((t) => t.kind)).toEqual(['unknown', 'community', 'community']);
+      const { isError, body } = await call(client, 'vk_wall_create_comment', { owner_id: 7, post_id: 1, message: 'hi' });
+      expect(isError).toBe(true);
+      expect(body.error).toMatch(/community_id/);
+    });
+    expect(sent('wall.createComment')).toEqual([]);
+  }, 30000);
+
+  it('does not post as the user when the post names no wall, and does when it names one outside the communities', async () => {
+    await withServer(`${USER},${A},${B}`, async (client) => {
+      const unnamed = await call(client, 'vk_wall_post', { message: 'hi' });
+      expect(unnamed.isError).toBe(true);
+      expect(unnamed.body.error).toContain('Several communities are configured');
+      expect(unnamed.body.error).toContain('owner_id');
+      expect(sent('wall.post')).toEqual([]);
+
+      expect((await call(client, 'vk_wall_post', { message: 'hi', owner_id: -999 })).isError).toBe(false);
+    });
+    expect(sent('wall.post').map((r) => [r.token, r.params.owner_id])).toEqual([[USER, '-999']]);
+  }, 30000);
+
+  it('asks between one community and a user token instead of guessing, and keeps the inbox to the community', async () => {
+    await withServer(`${USER},${A}`, async (client) => {
+      const { isError, body } = await call(client, 'vk_wall_post', { message: 'hi' });
+      expect(isError).toBe(true);
+      expect(body.error).not.toContain('Several communities');
+      expect(body.error).toContain('101 — Alpha (alpha_club)');
+      expect(body.error).toContain('owner_id');
+      expect((await call(client, 'vk_messages_get_conversations')).isError).toBe(false);
+    });
+    expect(sent('wall.post')).toEqual([]);
+    expect(sent('messages.getConversations').map((r) => r.token)).toEqual([A]);
   }, 30000);
 });

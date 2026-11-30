@@ -227,7 +227,8 @@ messages, events — take a `community_id` (the ID or short name), and the model
 names the community there. A negative `owner_id` or a `group_id` that names one
 of your communities picks its token as well. With several communities and none
 named, a write is refused with the list of them: the server does not guess in
-whose name to post. Reads (walls with `VK_SERVICE_KEY`, profiles, members) need
+whose name to post. A user token next to community tokens writes only where
+`owner_id` names a wall that is none of your communities. Reads (walls with `VK_SERVICE_KEY`, profiles, members) need
 no community.
 
 What a community token cannot do, several of them cannot do either: VK refuses

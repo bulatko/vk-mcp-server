@@ -8,7 +8,9 @@
   (ID or short name); a negative `owner_id` or a `group_id` naming a configured
   community picks its token too. With several communities and none named, a
   write is refused with the list of them instead of going out in a guessed
-  name. Reads go to a user token when one is configured. `vk_events_listen`
+  name. Reads go to a user token when one is configured; it writes only where
+  `owner_id` names a wall outside your communities, and a token VK could not
+  identify never writes unasked. `vk_events_listen`
   keeps a stream per community, `vk_events_get` says which community its events
   are from. `vk_token_info` answers `kind: "several"` with each token and the
   communities; tokens never appear in it. `--check` reports each token. With a

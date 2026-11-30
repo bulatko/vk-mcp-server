@@ -442,6 +442,8 @@ const TOKEN_PROBE_TIMEOUT_MS = 5000;
 // A hundred communities make a hundred probes of two or three requests each;
 // VK limits requests per second, so they go a few at a time.
 const PROBES_AT_ONCE = 8;
+/** The reason a probe gives for a token VK rejected; such a token is never picked to act. */
+const REJECTED_REASON = 'VK rejected the token as invalid (error 5)';
 let tokenProbes;
 let tokenProbe;
 
@@ -490,7 +492,7 @@ async function probeToken(client) {
     };
   } catch (error) {
     if (error.vkCode === 28) return { kind: 'service' };
-    if (error.vkCode === 5) return { kind: 'unknown', reason: 'VK rejected the token as invalid (error 5)' };
+    if (error.vkCode === 5) return { kind: 'unknown', reason: REJECTED_REASON };
     if (!error.vkCode) return { kind: 'unknown', reason: `VK could not be asked: ${error.message}` };
   }
 
@@ -677,7 +679,7 @@ function listCommunities(communities) {
  */
 async function firstNonCommunityClient() {
   const found = await detectTokens();
-  const i = found.findIndex((info) => info.kind !== 'community' && !/error 5\)/.test(info.reason ?? ''));
+  const i = found.findIndex((info) => info.kind !== 'community' && info.reason !== REJECTED_REASON);
   return i === -1 ? null : clients[i];
 }
 
@@ -710,17 +712,42 @@ async function route(name, args) {
     (Number.isFinite(owner) && owner < 0 && findCommunity(communities, -owner)) || findCommunity(communities, args.group_id);
   if (named) return { client: named.client, community: named };
 
-  if (!COMMUNITY_ONLY.has(name)) {
-    const client = await firstNonCommunityClient();
-    if (client) return { client };
+  // Only a token VK confirmed as a person's writes as one: an unknown token may
+  // be a community's whose probe failed, and would write in its name unasked.
+  const found = await detectTokens();
+  const users = COMMUNITY_ONLY.has(name) ? [] : clients.filter((_, i) => found[i].kind === 'user');
+
+  // A target that is none of the communities (someone's wall, another
+  // community) is written to as the user.
+  const target = args.owner_id !== undefined || (args.group_id !== undefined && args.group_id !== '');
+  if (target && users.length) return { client: users[0] };
+
+  // Nothing named: fine only when there is one way to act at all.
+  if (communities.length + users.length === 1) {
+    return communities.length ? { client: communities[0].client, community: communities[0] } : { client: users[0] };
   }
 
-  // Not covered by "say which": there is nothing to choose between.
-  if (communities.length === 1) return { client: communities[0].client, community: communities[0] };
-  if (!communities.length) throw new Error(`It acts as a community. ${NEEDS_COMMUNITY_TOKEN}`);
-  throw new Error(
-    `Several communities are configured; say which with community_id:\n${listCommunities(communities)}`
-  );
+  if (!communities.length && !users.length) {
+    if (COMMUNITY_ONLY.has(name)) throw new Error(`It acts as a community. ${NEEDS_COMMUNITY_TOKEN}`);
+    throw new Error(
+      'None of the configured tokens is known to act as a community or a person: VK did not say what they are (see vk_token_info). Nothing was sent.'
+    );
+  }
+  const parts = [];
+  if (communities.length) {
+    parts.push(
+      `${communities.length > 1 ? 'Several communities are configured' : `One community is configured, next to ${users.length > 1 ? 'user tokens' : 'a user token'}`}; ` +
+        `to act as a community, say which with community_id:\n${listCommunities(communities)}`
+    );
+  }
+  if (users.length) {
+    parts.push(
+      communities.length
+        ? 'To write as the user instead, give owner_id of the wall to write on.'
+        : 'Several user tokens are configured; give owner_id of the wall to write on.'
+    );
+  }
+  throw new Error(`${parts.join('\n')}\nNothing was sent.`);
 }
 
 // ============================================

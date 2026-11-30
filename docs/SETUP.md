@@ -153,8 +153,10 @@ The model picks the community in each call: tools that act as one (posting,
 commenting, stories, messages, events) take `community_id` — the ID or short
 name — and a negative `owner_id` or a `group_id` naming one of your communities
 works as well. If several are configured and none is named, the server refuses
-the write and lists them, rather than guess. With a single token nothing
-changes and `community_id` is not needed.
+the write and lists them, rather than guess. A user token among them writes
+only where `owner_id` names a wall that is none of your communities; a token VK
+could not identify never writes unasked. With a single token nothing changes
+and `community_id` is not needed.
 
 The limits of a community token stay: VK refuses it editing or deleting posts,
 reading statistics and changing community settings (error 27), however many
