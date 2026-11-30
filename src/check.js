@@ -9,6 +9,8 @@
  * the shape of what you have.
  */
 
+import { parseTokens } from './tokens.js';
+
 const VK_API_VERSION = '5.199';
 const VK_API_BASE = process.env.VK_API_BASE || 'https://api.vk.com/method';
 
@@ -29,21 +31,8 @@ const NO = '✗';
 // ones on which the server repeats a read with VK_SERVICE_KEY.
 const WRONG_TOKEN_KIND = new Set([27, 1051]);
 
-export async function runCheck() {
-  const serviceKey = process.env.VK_SERVICE_KEY;
-  // A service key on its own is checked as the token: it is what calls go out with.
-  const token = process.env.VK_ACCESS_TOKEN || serviceKey;
-  const fallback = process.env.VK_ACCESS_TOKEN && serviceKey ? serviceKey : null;
-
-  if (!token) {
-    console.error(`${NO} VK_ACCESS_TOKEN is not set.`);
-    console.error('   A community token takes three clicks: community → Manage → API usage → Access tokens.');
-    console.error('   Guide: https://github.com/bulatko/vk-mcp-server/blob/master/docs/SETUP.md');
-    process.exit(1);
-  }
-
-  console.error(`Checking token (${token.length} characters)…\n`);
-
+/** Says what the token is and whom it acts as; the kind, or null when VK rejected it. */
+async function identify(token) {
   // users.get with no arguments returns the token owner — the cheapest way to
   // learn whether this is a user token and who it belongs to.
   const self = await call(token, 'users.get');
@@ -59,7 +48,7 @@ export async function runCheck() {
     }
     else if (code === 8) console.error('   The app that issued this token is blocked. Create your own app at https://vk.com/editapp?act=create and issue a fresh token.');
     else if (code === 1051 || code === 28) console.error('   This looks like a service token, which cannot call user methods.');
-    process.exit(1);
+    return null;
   }
 
   let kind = 'unknown';
@@ -90,6 +79,28 @@ export async function runCheck() {
       console.error(`${OK} Service token — public data only`);
     }
   }
+  return kind;
+}
+
+export async function runCheck() {
+  const serviceKey = process.env.VK_SERVICE_KEY;
+  const tokens = parseTokens(process.env.VK_ACCESS_TOKEN);
+  if (tokens.length > 1) return checkSeveral(tokens, serviceKey);
+  // A service key on its own is checked as the token: it is what calls go out with.
+  const token = tokens[0] || serviceKey;
+  const fallback = tokens.length && serviceKey ? serviceKey : null;
+
+  if (!token) {
+    console.error(`${NO} VK_ACCESS_TOKEN is not set.`);
+    console.error('   A community token takes three clicks: community → Manage → API usage → Access tokens.');
+    console.error('   Guide: https://github.com/bulatko/vk-mcp-server/blob/master/docs/SETUP.md');
+    process.exit(1);
+  }
+
+  console.error(`Checking token (${token.length} characters)…\n`);
+
+  const kind = await identify(token);
+  if (!kind) process.exit(1);
 
   // Probe what the token can actually reach. Each of these is a read, and each
   // one maps to a group of tools the user would otherwise find broken by trial.
@@ -176,4 +187,24 @@ export async function runCheck() {
   // Writing is never probed: doing so would post, edit or delete something.
   console.error('\nWrite tools (posting, editing, deleting) are not probed — that would');
   console.error('change something on VK. Try them on a community you own.');
+}
+
+/**
+ * Several tokens, one per community: a block per token saying what it is and
+ * whom it acts as. What each reaches is left to a check of that token alone —
+ * a hundred communities would otherwise make a thousand requests.
+ */
+async function checkSeveral(tokens, serviceKey) {
+  console.error(`Checking ${tokens.length} tokens…`);
+  let rejected = 0;
+  for (const [i, token] of tokens.entries()) {
+    console.error(`\nToken ${i + 1} of ${tokens.length} (${token.length} characters):`);
+    if (!(await identify(token))) rejected += 1;
+  }
+  if (serviceKey) {
+    console.error(`\n${OK} VK_SERVICE_KEY set — reads a token is refused are retried with it`);
+  }
+  console.error('\nWhat each token reaches is not probed here: run --check with');
+  console.error('VK_ACCESS_TOKEN set to one of them to see that.');
+  if (rejected) process.exit(1);
 }

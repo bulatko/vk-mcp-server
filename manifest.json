@@ -44,7 +44,7 @@
     "vk_access_token": {
       "type": "string",
       "title": "VK access token",
-      "description": "To let the assistant post, use a community token: open a community you manage → Manage → API usage → Access tokens → Create token, ticking wall, photos, stories, messages and manage. It never expires and needs no app. It posts, comments and publishes stories as the community; VK refuses it wall reads, so add the service key below for those. Full guide: https://github.com/bulatko/vk-mcp-server/blob/master/docs/SETUP.md",
+      "description": "To let the assistant post, use a community token: open a community you manage → Manage → API usage → Access tokens → Create token, ticking wall, photos, stories, messages and manage. It never expires and needs no app. It posts, comments and publishes stories as the community; VK refuses it wall reads, so add the service key below for those. Several communities: paste their tokens separated by commas. Full guide: https://github.com/bulatko/vk-mcp-server/blob/master/docs/SETUP.md",
       "sensitive": true,
       "required": true
     },

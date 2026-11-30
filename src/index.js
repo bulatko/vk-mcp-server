@@ -14,6 +14,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { CommunityEvents, DEFAULT_EVENT_TYPES, WAIT_SECONDS } from './events.js';
+import { parseTokens } from './tokens.js';
 
 // Single source of truth for the version — announcing a hardcoded one drifts.
 const { version: VERSION } = createRequire(import.meta.url)('../package.json');
@@ -385,7 +386,8 @@ Usage:
 
 Environment:
   VK_ACCESS_TOKEN   the token tools act with, usually a community token; the server
-                    starts and lists tools without it
+                    starts and lists tools without it. Several communities: their
+                    tokens separated by commas, tools then take community_id
   VK_SERVICE_KEY    optional app service key; reads the access token is refused
                     (a wall, under a community token) are made with it instead
   VK_TIMEOUT_MS     abort a VK request after this many ms (default 30000)
@@ -403,13 +405,21 @@ Docs: https://github.com/bulatko/vk-mcp-server`);
 // a user who installs the bundle before pasting a token sees the process die
 // with a message on a stream no chat window shows. So we start regardless, and
 // the first tool call is what explains the missing token, in the chat.
-const VK_ACCESS_TOKEN = process.env.VK_ACCESS_TOKEN;
+// Several tokens, one per community, may be listed in it (see tokens.js).
+const ACCESS_TOKENS = parseTokens(process.env.VK_ACCESS_TOKEN);
+const VK_ACCESS_TOKEN = ACCESS_TOKENS[0];
 // A community token posts but cannot read a wall; a service key reads but
 // cannot post. Neither covers what someone running a community needs, so
 // both can be set, and VKClient sends each read the token refuses to the key.
 const VK_SERVICE_KEY = process.env.VK_SERVICE_KEY;
 
-const vk = new VKClient(VK_ACCESS_TOKEN, VK_SERVICE_KEY);
+// One client per token, all sharing the key; each remembers on its own which
+// methods its token was refused, since a user token and a community token are
+// refused different ones. Without a token there is still one client: the key's.
+const clients = (ACCESS_TOKENS.length ? ACCESS_TOKENS : [VK_ACCESS_TOKEN]).map(
+  (token) => new VKClient(token, VK_SERVICE_KEY)
+);
+const SEVERAL = clients.length > 1;
 
 // ============================================
 // WHAT THE TOKENS REACH
@@ -429,19 +439,44 @@ const vk = new VKClient(VK_ACCESS_TOKEN, VK_SERVICE_KEY);
  * a token VK rejects, a VK that does not answer in time: every tool stays listed.
  */
 const TOKEN_PROBE_TIMEOUT_MS = 5000;
+// A hundred communities make a hundred probes of two or three requests each;
+// VK limits requests per second, so they go a few at a time.
+const PROBES_AT_ONCE = 8;
+let tokenProbes;
 let tokenProbe;
 
-/** What VK_ACCESS_TOKEN is, asked of VK on first use and remembered. */
+/** What each token is, in the order of VK_ACCESS_TOKEN, asked of VK on first use and remembered. */
+function detectTokens() {
+  tokenProbes ??= (async () => {
+    const found = new Array(clients.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < clients.length) {
+        const i = next++;
+        found[i] = await probeToken(clients[i]);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(PROBES_AT_ONCE, clients.length) }, worker));
+    return found;
+  })();
+  return tokenProbes;
+}
+
+/**
+ * What VK_ACCESS_TOKEN is, asked of VK on first use and remembered. With
+ * several tokens, kind is "several" and tokens holds what each one is.
+ */
 function detectToken() {
-  tokenProbe ??= probeToken();
+  tokenProbe ??= detectTokens().then((found) => (SEVERAL ? { kind: 'several', tokens: found } : found[0]));
   return tokenProbe;
 }
 
-async function probeToken() {
-  if (!VK_ACCESS_TOKEN) return { kind: VK_SERVICE_KEY ? 'service' : 'none' };
+async function probeToken(client) {
+  const token = client.accessToken;
+  if (!token) return { kind: VK_SERVICE_KEY ? 'service' : 'none' };
   // Straight to VK with the token itself: VKClient.call would hand a refusal
   // to the service key, and the refusal is the answer here.
-  const ask = (method, params = {}) => vk.request(method, params, VK_ACCESS_TOKEN);
+  const ask = (method, params = {}) => client.request(method, params, token);
 
   try {
     // Only a community token may call this, and it answers with the rights the
@@ -459,7 +494,7 @@ async function probeToken() {
     if (!error.vkCode) return { kind: 'unknown', reason: `VK could not be asked: ${error.message}` };
   }
 
-  if (VK_ACCESS_TOKEN.startsWith('vk2.')) return { kind: 'vkid' };
+  if (token.startsWith('vk2.')) return { kind: 'vkid' };
   // users.get without arguments names the owner of a user token.
   const me = await ask('users.get').catch(() => null);
   if (Array.isArray(me) && me.length) return { kind: 'user' };
@@ -509,6 +544,11 @@ const NEEDS_USER_TOKEN = 'VK keeps this for user tokens, which it no longer issu
 /** Why the configured tokens cannot use a tool, or null when they can. */
 function whyUnreachable(name, info) {
   if (name === 'vk_token_info') return null;
+  if (info.kind === 'several') {
+    // A tool is there when any of the tokens reaches it; the server picks that one.
+    const reasons = info.tokens.map((one) => whyUnreachable(name, one));
+    return reasons.includes(null) ? null : [...new Set(reasons)].join(' ');
+  }
   const keyReads = Boolean(VK_SERVICE_KEY) || info.kind === 'service' || info.kind === 'vkid';
   if (keyReads && REACHED_BY_KEY.has(name)) return null;
 
@@ -557,16 +597,131 @@ async function listedTools() {
 }
 
 /** The community a community token acts as, from the token probe or, failing that, from VK. */
-async function ownCommunityId() {
+async function ownCommunityId(client) {
   const info = await detectToken();
   if (info.community) return info.community.id;
-  const found = await vk.call('groups.getById').then((r) => (r.groups ?? r)[0], () => null);
+  const found = await client.call('groups.getById').then((r) => (r.groups ?? r)[0], () => null);
   if (!found) throw new Error(`Listening to a community needs a community token. ${NEEDS_COMMUNITY_TOKEN}`);
   return found.id;
 }
 
-/** Events of the community, once vk_events_listen has started them. One per process: stdio serves one client. */
-let communityEvents = null;
+/**
+ * Events per community, once vk_events_listen has started them, by community
+ * id. One set per process: stdio serves one client.
+ */
+const communityEvents = new Map();
+
+// ============================================
+// WHICH TOKEN ACTS
+// ============================================
+
+/**
+ * Tools that act as a community, and so must know which one when
+ * VK_ACCESS_TOKEN holds several: they take community_id. Writing has to be
+ * told — the server does not guess whose name to post in.
+ */
+const ACTS_AS_COMMUNITY = new Set([
+  'vk_wall_post',
+  'vk_wall_create_comment',
+  'vk_stories_post_photo',
+  'vk_stories_post_video',
+  'vk_messages_get_conversations',
+  'vk_messages_get_history',
+  'vk_messages_send',
+  'vk_messages_mark_as_read',
+  'vk_events_listen',
+  'vk_events_get',
+]);
+
+const COMMUNITY_ID_DESCRIPTION =
+  'Which of your communities acts, when VK_ACCESS_TOKEN holds tokens of several (ID or short name, e.g. 123 or apiclub; see vk_token_info). Leave out with a single token.';
+
+const LISTED_AT_MOST = 20;
+
+/** The communities the tokens act as, each with the client of its token, in configured order. */
+async function configuredCommunities() {
+  const found = await detectTokens();
+  const seen = new Set();
+  const communities = [];
+  found.forEach((info, i) => {
+    if (!info.community || seen.has(info.community.id)) return;
+    seen.add(info.community.id);
+    communities.push({ ...info.community, client: clients[i] });
+  });
+  return communities;
+}
+
+/** The community a community_id, owner_id or group_id names: id (with or without a minus) or short name. */
+function findCommunity(communities, ref) {
+  if (ref === undefined || ref === null || ref === '') return null;
+  const text = String(ref).trim().toLowerCase();
+  const id = /^-?\d+$/.test(text) ? Math.abs(Number(text)) : null;
+  return communities.find((c) => (id !== null ? c.id === id : c.screen_name?.toLowerCase() === text)) ?? null;
+}
+
+/** One line per community, cut at LISTED_AT_MOST. */
+function listCommunities(communities) {
+  const lines = communities
+    .slice(0, LISTED_AT_MOST)
+    .map((c) => `${c.id} — ${c.name}${c.screen_name ? ` (${c.screen_name})` : ''}`);
+  if (communities.length > LISTED_AT_MOST) {
+    lines.push(`…and ${communities.length - LISTED_AT_MOST} more — vk_token_info lists all`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * The first token that is not a community's: the one that reads, and that a
+ * write not tied to a community goes out with. A token VK rejected as invalid
+ * is skipped — it would fail every call it was handed.
+ */
+async function firstNonCommunityClient() {
+  const found = await detectTokens();
+  const i = found.findIndex((info) => info.kind !== 'community' && !/error 5\)/.test(info.reason ?? ''));
+  return i === -1 ? null : clients[i];
+}
+
+/**
+ * Which client a tool call goes out with, and the community it acts as when
+ * that is known. With one token, that token — as it always was.
+ */
+async function route(name, args) {
+  if (!ACTS_AS_COMMUNITY.has(name)) {
+    if (!SEVERAL) return { client: clients[0] };
+    return { client: (await firstNonCommunityClient()) ?? clients[0] };
+  }
+
+  const asked = args.community_id;
+  if (!SEVERAL && (asked === undefined || asked === null || asked === '')) return { client: clients[0], single: true };
+
+  const communities = await configuredCommunities();
+  if (asked !== undefined && asked !== null && asked !== '') {
+    const community = findCommunity(communities, asked);
+    if (community) return { client: community.client, community };
+    throw new Error(
+      communities.length
+        ? `None of the configured tokens acts as community ${asked}. Configured communities:\n${listCommunities(communities)}`
+        : `None of the configured tokens acts as community ${asked}: VK_ACCESS_TOKEN holds no community token. ${NEEDS_COMMUNITY_TOKEN}`
+    );
+  }
+
+  const owner = Number(args.owner_id);
+  const named =
+    (Number.isFinite(owner) && owner < 0 && findCommunity(communities, -owner)) || findCommunity(communities, args.group_id);
+  if (named) return { client: named.client, community: named };
+
+  if (!COMMUNITY_ONLY.has(name)) {
+    const client = await firstNonCommunityClient();
+    if (client) return { client };
+  }
+
+  // Not covered by "say which": there is nothing to choose between.
+  if (communities.length === 1) return { client: communities[0].client, community: communities[0] };
+  if (!communities.length) throw new Error(`It acts as a community. ${NEEDS_COMMUNITY_TOKEN}`);
+  throw new Error(
+    `Several communities are configured; say which with community_id:\n${listCommunities(communities)}`
+  );
+}
 
 // ============================================
 // APP UI (MCP Apps)
@@ -1154,6 +1309,7 @@ const OUTPUT_SCHEMAS = {
   vk_events_get: {
     type: 'object',
     properties: {
+      community_id: { type: 'number', description: 'The community these events are from' },
       listening: { type: 'boolean', description: 'Whether events are still being received' },
       stopped_because: { type: 'string', description: 'Why listening ended, when it has' },
       since: { type: 'string', description: 'When listening began' },
@@ -1181,9 +1337,19 @@ const OUTPUT_SCHEMAS = {
     properties: {
       kind: {
         type: 'string',
-        description: 'community, user, vkid (a VK ID sign-in token), service (an app service key), none, or unknown when VK could not say',
+        description: 'community, user, vkid (a VK ID sign-in token), service (an app service key), none, or unknown when VK could not say; several when VK_ACCESS_TOKEN holds more than one token',
       },
       community: { type: 'object', description: 'The community a community token acts as: id, name, screen_name' },
+      tokens: {
+        type: 'array',
+        items: { type: 'object' },
+        description: 'With several tokens: what each one is, in the order given (kind, community, scopes, reason)',
+      },
+      communities: {
+        type: 'array',
+        items: { type: 'object' },
+        description: 'With several tokens: the communities they act as (id, name, screen_name) — what community_id takes',
+      },
       scopes: { type: 'array', items: { type: 'string' }, description: 'Rights a community token was issued with, as VK names them' },
       service_key: { type: 'boolean', description: 'Whether VK_SERVICE_KEY is set; reads the token is refused are made with it' },
       reason: { type: 'string', description: 'Why the kind is unknown' },
@@ -1286,6 +1452,9 @@ const WRITING_TOOLS = {
 for (const tool of tools) {
   if (OUTPUT_SCHEMAS[tool.name]) tool.outputSchema = OUTPUT_SCHEMAS[tool.name];
   if (TOOL_ICONS[tool.name]) tool.icons = TOOL_ICONS[tool.name];
+  if (ACTS_AS_COMMUNITY.has(tool.name)) {
+    tool.inputSchema.properties.community_id = { type: 'string', description: COMMUNITY_ID_DESCRIPTION };
+  }
 
   const write = WRITING_TOOLS[tool.name];
   tool.annotations = {
@@ -1303,6 +1472,8 @@ for (const tool of tools) {
 async function handleToolCall(name, args) {
   try {
     let result;
+    // vk_events_get reads a stream already started, and picks it itself.
+    const { client: vk, community, single } = name === 'vk_events_get' ? {} : await route(name, args);
 
     switch (name) {
       case 'vk_users_get':
@@ -1340,10 +1511,11 @@ async function handleToolCall(name, args) {
         // Without owner_id VK posts to the token's own wall, and a community
         // token has none: it refuses with 214. The community's wall is what was
         // meant, and the probe already knows which community that is.
+        // With several tokens, the community is the one the call was routed to.
         let ownerId = args.owner_id;
         if (ownerId === undefined) {
-          const info = await detectToken();
-          if (info.community) ownerId = -info.community.id;
+          const acting = single ? (await detectToken()).community : community;
+          if (acting) ownerId = -acting.id;
         }
         result = await vk.wallPost({
           owner_id: ownerId,
@@ -1485,11 +1657,15 @@ async function handleToolCall(name, args) {
       }
 
       case 'vk_events_listen': {
-        if (communityEvents && !communityEvents.stopped) {
-          result = { listening: true, community_id: communityEvents.groupId, since: communityEvents.since };
+        // With one token the stream is known before VK is asked which community it is.
+        const already = community
+          ? communityEvents.get(community.id)
+          : single && [...communityEvents.values()][0];
+        if (already && !already.stopped) {
+          result = { listening: true, community_id: already.groupId, since: already.since };
           break;
         }
-        const groupId = await ownCommunityId();
+        const groupId = community ? community.id : await ownCommunityId(vk);
         const before = await vk.call('groups.getLongPollSettings', { group_id: groupId });
         const types = args.types?.length ? args.types : DEFAULT_EVENT_TYPES;
         const change = Object.fromEntries(types.filter((type) => !before.events?.[type]).map((type) => [type, 1]));
@@ -1503,7 +1679,7 @@ async function handleToolCall(name, args) {
 
         const events = new CommunityEvents((method, params) => vk.call(method, params), groupId);
         await events.start();
-        communityEvents = events;
+        communityEvents.set(groupId, events);
         result = {
           listening: true,
           community_id: groupId,
@@ -1515,22 +1691,52 @@ async function handleToolCall(name, args) {
         break;
       }
 
-      case 'vk_events_get':
-        if (!communityEvents) {
+      case 'vk_events_get': {
+        if (!communityEvents.size) {
           throw new Error(
             'Not listening yet: call vk_events_listen first. VK keeps no history, so events are seen only from that moment on.'
           );
         }
-        result = await communityEvents.read({ after: args.after, types: args.types, wait: args.wait, limit: args.limit });
+        let events;
+        const asked = args.community_id;
+        if (asked !== undefined && asked !== null && asked !== '') {
+          // A short name is known only for a community a token acts as.
+          const named = /^-?\d+$/.test(String(asked).trim())
+            ? Math.abs(Number(asked))
+            : findCommunity(await configuredCommunities(), asked)?.id;
+          events = communityEvents.get(named);
+          if (!events) throw new Error(`Not listening to community ${asked}: call vk_events_listen with that community first.`);
+        } else if (communityEvents.size === 1) {
+          [events] = communityEvents.values();
+        } else {
+          const listened = [...communityEvents.keys()];
+          const known = new Map((await configuredCommunities()).map((c) => [c.id, c]));
+          throw new Error(
+            `Listening to several communities; say which with community_id:\n${listCommunities(
+              listened.map((id) => known.get(id) ?? { id, name: `community ${id}` })
+            )}`
+          );
+        }
+        result = {
+          community_id: events.groupId,
+          ...(await events.read({ after: args.after, types: args.types, wait: args.wait, limit: args.limit })),
+        };
         break;
+      }
 
       case 'vk_token_info': {
         const info = await detectToken();
         const unavailable = tools
           .map((tool) => ({ tool: tool.name, reason: whyUnreachable(tool.name, info) }))
           .filter((entry) => entry.reason);
+        // Several tokens: what each is (the probes hold no token), and the
+        // communities they act as — the names community_id takes.
+        const several = info.kind === 'several' && {
+          communities: (await configuredCommunities()).map(({ id, name, screen_name }) => ({ id, name, screen_name })),
+        };
         result = {
           ...info,
+          ...several,
           service_key: Boolean(VK_SERVICE_KEY),
           tools: tools.map((tool) => tool.name).filter((name) => !whyUnreachable(name, info)),
           unavailable,
@@ -1913,7 +2119,7 @@ async function main() {
   serveStdio(buildServer);
   // A poll held open for VK would keep the process alive after the client
   // hangs up, polling for nobody. Stop listening when stdin ends.
-  const hangUp = () => communityEvents?.stop('the client disconnected');
+  const hangUp = () => communityEvents.forEach((events) => events.stop('the client disconnected'));
   process.stdin.once('end', hangUp);
   process.stdin.once('close', hangUp);
   console.error('VK MCP Server running on stdio');
