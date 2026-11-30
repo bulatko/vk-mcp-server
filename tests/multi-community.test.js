@@ -43,11 +43,15 @@ let inFlight = 0;
 let mostInFlight = 0;
 /** Events waiting on each community's event server. */
 let queues = {};
+/** Tokens whose next probe VK fails. */
+let failFirstProbe = new Set();
 
 const update = (groupId, type, object = {}) => ({ type, object, group_id: groupId, event_id: `e${Math.random()}` });
 
 /** What VK answers, by token and method. */
 const answer = async (token, method) => {
+  // A probe that fails once: HTTP 500 on the first groups.getTokenPermissions of these tokens.
+  if (method === 'groups.getTokenPermissions' && failFirstProbe.delete(token)) return null;
   const group = groupOf(token);
   // Community 404's probe fails: VK answers it with an internal error.
   if (group?.id === 404 && method === 'groups.getTokenPermissions') return refuse(10, 'Internal server error');
@@ -117,6 +121,11 @@ beforeAll(async () => {
       const params = Object.fromEntries(new URLSearchParams(body));
       received.push({ method, token: params.access_token, params });
       const reply = await answer(params.access_token, method);
+      if (!reply) {
+        res.statusCode = 500;
+        res.end();
+        return;
+      }
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify(reply));
     });
@@ -133,12 +142,15 @@ beforeEach(() => {
   queues = {};
   inFlight = 0;
   mostInFlight = 0;
+  failFirstProbe = new Set();
 });
 
 /** Starts the server with VK_ACCESS_TOKEN set to value, runs fn with a client, closes it. */
-const withServer = async (value, fn) => {
+const withServer = async (value, fn, extra = {}) => {
   const env = { ...process.env, VK_API_BASE: `http://127.0.0.1:${http.address().port}`, VK_ACCESS_TOKEN: value };
   delete env.VK_SERVICE_KEY;
+  delete env.VK_PROBE_RETRY_MS;
+  Object.assign(env, extra);
   const transport = new StdioClientTransport({ command: process.execPath, args: [SERVER], env });
   const client = new Client({ name: 'multi-community-tests', version: '1.0.0' }, { capabilities: {} });
   await client.connect(transport);
@@ -388,5 +400,35 @@ describe('several community tokens', () => {
     });
     expect(sent('wall.post')).toEqual([]);
     expect(sent('messages.getConversations').map((r) => r.token)).toEqual([A]);
+  }, 30000);
+
+  it('asks VK again about a token whose probe failed, and then acts with it', async () => {
+    failFirstProbe.add(B);
+    await withServer(`${A},${B}`, async (client) => {
+      await client.listTools();
+      expect((await call(client, 'vk_wall_post', { message: 'hi', community_id: '202' })).isError).toBe(false);
+    }, { VK_PROBE_RETRY_MS: '0' });
+    expect(sent('groups.getTokenPermissions').filter((r) => r.token === B)).toHaveLength(2);
+    expect(sent('wall.post').map((r) => [r.token, r.params.owner_id])).toEqual([[B, '-202']]);
+  }, 30000);
+
+  it('does not ask again before the retry interval is up', async () => {
+    failFirstProbe.add(B);
+    await withServer(`${A},${B}`, async (client) => {
+      await client.listTools();
+      const { isError } = await call(client, 'vk_wall_post', { message: 'hi', community_id: '202' });
+      expect(isError).toBe(true);
+      const { structured } = await call(client, 'vk_token_info');
+      expect(structured.tokens.map((t) => t.kind)).toEqual(['community', 'unknown']);
+    });
+    expect(sent('groups.getTokenPermissions').filter((r) => r.token === B)).toHaveLength(1);
+    expect(sent('wall.post')).toEqual([]);
+  }, 30000);
+
+  it('lists only what the live tokens reach when VK rejected one of them', async () => {
+    const names = await withServer(`${A},${INVALID}`, async (client) => (await client.listTools()).tools.map((t) => t.name));
+    expect(names).toContain('vk_wall_post');
+    expect(names).not.toContain('vk_stats_get');
+    expect(names).not.toContain('vk_wall_edit');
   }, 30000);
 });

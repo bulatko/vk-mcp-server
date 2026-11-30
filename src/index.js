@@ -391,6 +391,8 @@ Environment:
   VK_SERVICE_KEY    optional app service key; reads the access token is refused
                     (a wall, under a community token) are made with it instead
   VK_TIMEOUT_MS     abort a VK request after this many ms (default 30000)
+  VK_PROBE_RETRY_MS ask VK again what a token is, when it did not answer, at most
+                    this often in ms (default 30000)
   VK_API_BASE       point at an API mirror or proxy
   VK_LOGIN_PORT     local port used by --login (default 8790)
 
@@ -444,33 +446,58 @@ const TOKEN_PROBE_TIMEOUT_MS = 5000;
 const PROBES_AT_ONCE = 8;
 /** The reason a probe gives for a token VK rejected; such a token is never picked to act. */
 const REJECTED_REASON = 'VK rejected the token as invalid (error 5)';
-let tokenProbes;
-let tokenProbe;
+/**
+ * An answer that says what the token is stays. One that does not — VK timed
+ * out, was down, or was busy (6, 10) — is asked again on a later use, at most
+ * this often per token: a hundred probes against VK's limits will lose some,
+ * and a token lost that way would otherwise be off until a restart.
+ */
+// Not `Number(...) || 30000` as for VK_TIMEOUT_MS: 0 is a valid value here (ask every time).
+const PROBE_RETRY_ENV = process.env.VK_PROBE_RETRY_MS?.trim();
+const PROBE_RETRY_MS = PROBE_RETRY_ENV && Number(PROBE_RETRY_ENV) >= 0 ? Number(PROBE_RETRY_ENV) : 30000;
+const SURE_KINDS = new Set(['community', 'user', 'vkid', 'service', 'none']);
+const isSure = (info) => SURE_KINDS.has(info.kind) || info.reason === REJECTED_REASON;
 
-/** What each token is, in the order of VK_ACCESS_TOKEN, asked of VK on first use and remembered. */
+/** Per token: the last answer, when it came, and the probe under way, if any. */
+const probes = clients.map(() => ({ info: null, at: 0, pending: null }));
+let probing = 0;
+const queued = [];
+
+/** Runs a probe once fewer than PROBES_AT_ONCE are under way. */
+async function oneOfFew(probe) {
+  while (probing >= PROBES_AT_ONCE) await new Promise((resolve) => queued.push(resolve));
+  probing += 1;
+  try {
+    return await probe();
+  } finally {
+    probing -= 1;
+    queued.shift()?.();
+  }
+}
+
+/** What token i is: remembered when sure, asked again when not and due. Never two probes of one token at once. */
+function probeOnce(i) {
+  const state = probes[i];
+  if (state.pending) return state.pending;
+  if (state.info && (isSure(state.info) || Date.now() - state.at < PROBE_RETRY_MS)) return state.info;
+  state.pending = oneOfFew(() => probeToken(clients[i])).then((info) => {
+    Object.assign(state, { info, at: Date.now(), pending: null });
+    return info;
+  });
+  return state.pending;
+}
+
+/** What each token is, in the order of VK_ACCESS_TOKEN, asked of VK on first use. */
 function detectTokens() {
-  tokenProbes ??= (async () => {
-    const found = new Array(clients.length);
-    let next = 0;
-    const worker = async () => {
-      while (next < clients.length) {
-        const i = next++;
-        found[i] = await probeToken(clients[i]);
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(PROBES_AT_ONCE, clients.length) }, worker));
-    return found;
-  })();
-  return tokenProbes;
+  return Promise.all(probes.map((_, i) => probeOnce(i)));
 }
 
 /**
- * What VK_ACCESS_TOKEN is, asked of VK on first use and remembered. With
- * several tokens, kind is "several" and tokens holds what each one is.
+ * What VK_ACCESS_TOKEN is, asked of VK on first use. With several tokens,
+ * kind is "several" and tokens holds what each one is.
  */
 function detectToken() {
-  tokenProbe ??= detectTokens().then((found) => (SEVERAL ? { kind: 'several', tokens: found } : found[0]));
-  return tokenProbe;
+  return detectTokens().then((found) => (SEVERAL ? { kind: 'several', tokens: found } : found[0]));
 }
 
 async function probeToken(client) {
@@ -548,7 +575,10 @@ function whyUnreachable(name, info) {
   if (name === 'vk_token_info') return null;
   if (info.kind === 'several') {
     // A tool is there when any of the tokens reaches it; the server picks that one.
-    const reasons = info.tokens.map((one) => whyUnreachable(name, one));
+    // A token VK rejected reaches nothing, and must not hold the list open the
+    // way an unanswered probe does — unless every token is rejected.
+    const live = info.tokens.filter((one) => one.reason !== REJECTED_REASON);
+    const reasons = (live.length ? live : info.tokens).map((one) => whyUnreachable(name, one));
     return reasons.includes(null) ? null : [...new Set(reasons)].join(' ');
   }
   const keyReads = Boolean(VK_SERVICE_KEY) || info.kind === 'service' || info.kind === 'vkid';

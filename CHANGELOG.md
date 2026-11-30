@@ -4,7 +4,9 @@
 
 - Several communities in one server (#16). `VK_ACCESS_TOKEN` takes several
   tokens separated by commas or whitespace; each is asked of VK like a single
-  one, at most 8 at a time. Tools that act as a community take `community_id`
+  one, at most 8 at a time; a probe VK did not answer is repeated on a later
+  use, at most every 30 s (`VK_PROBE_RETRY_MS`), and a token VK rejected no
+  longer keeps every tool listed. Tools that act as a community take `community_id`
   (ID or short name); a negative `owner_id` or a `group_id` naming a configured
   community picks its token too. With several communities and none named, a
   write is refused with the list of them instead of going out in a guessed
