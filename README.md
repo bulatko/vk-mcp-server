@@ -1,5 +1,7 @@
 # VK MCP Server
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-bulatko-vk-mcp-server-64e047b9/badge.svg)](https://www.tensorblock.co/mcp/servers/github-bulatko-vk-mcp-server-64e047b9)
+
 <p align="center">
   <img src="https://upload.wikimedia.org/wikipedia/commons/2/21/VK.com-logo.svg" width="100" alt="VK Logo">
 </p>
