@@ -1,5 +1,7 @@
 # VK MCP Server — ВКонтакте для Claude и других AI-ассистентов
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-bulatko-vk-mcp-server-64e047b9/badge.svg)](https://www.tensorblock.co/mcp/servers/github-bulatko-vk-mcp-server-64e047b9)
+
 <p align="center">
   <a href="https://www.npmjs.com/package/vk-mcp-server"><img src="https://img.shields.io/npm/v/vk-mcp-server.svg" alt="npm version"></a>
   <a href="https://github.com/bulatko/vk-mcp-server/actions"><img src="https://github.com/bulatko/vk-mcp-server/workflows/CI/badge.svg" alt="CI"></a>
